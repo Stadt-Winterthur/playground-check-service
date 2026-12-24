@@ -5,6 +5,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using playground_check_service.Model;
+using playground_check_service.Helper;
 
 namespace playground_check_service.Controllers
 {
@@ -66,6 +67,12 @@ namespace playground_check_service.Controllers
         {
             ErrorMessage result = new ErrorMessage();
 
+            if (dryRun) return Ok(result);
+
+            User userFromDb = LoginController.getAuthorizedUser(this.User, false);
+            if (userFromDb == null || userFromDb.fid <= 0 || !userFromDb.active)
+                return Forbid();
+
             if (fid < 1)
             {
                 _logger.LogWarning("No FID given in playdevice picture update process.");
@@ -88,6 +95,9 @@ namespace playground_check_service.Controllers
                 result.errorMessage = "SPK-6";
                 return Ok(result);
             }
+
+            if (!SafePicture.IsValidUpload(pictureData))
+                return BadRequest("Ungültiges Bild oder Bildformat.");
 
             try
             {

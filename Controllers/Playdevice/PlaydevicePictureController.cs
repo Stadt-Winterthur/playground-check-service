@@ -2,11 +2,11 @@
 //      Author: Edgar Butwilowski
 //      Copyright (c) Vermessungsamt Winterthur. All rights reserved.
 // </copyright>
-using System.Text;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 using playground_check_service.Configuration;
+using playground_check_service.Helper;
 using playground_check_service.Model;
 
 namespace playground_check_service.Controllers
@@ -22,9 +22,14 @@ namespace playground_check_service.Controllers
     [Route("Playdevice/")]
     public class PlaydevicePictureController : ControllerBase
     {
+        private readonly ILogger<PlaydevicePictureController> _logger;
 
+        public PlaydevicePictureController(ILogger<PlaydevicePictureController> logger)
+        {
+            _logger = logger;
+        }
 
-        // GET Playdevice/3736373/Picture
+        // GET Playdevice/3736373/Picture (public read of passive raster images).
         [HttpGet]
         [Route("/Playdevice/{playdeviceFid}/Picture")]
         public IActionResult GetPicture(int playdeviceFid, bool dryRun = false)
@@ -32,9 +37,6 @@ namespace playground_check_service.Controllers
             try
             {
                 if (dryRun) return Ok();
-
-                byte[]? pictureData = null;
-                string? mimeType = null;
 
                 using var pgConn = new NpgsqlConnection(AppConfig.connectionString);
                 pgConn.Open();
@@ -44,112 +46,19 @@ namespace playground_check_service.Controllers
                 cmd.Parameters.AddWithValue("fid", playdeviceFid);
 
                 using var reader = cmd.ExecuteReader();
-                if (reader.Read() && !reader.IsDBNull(0))
-                {
-                    // Variante A: Spalte ist BYTEA mit ROHEN Bildbytes
-                    if (reader.GetFieldType(0) == typeof(byte[]))
-                    {
-                        var bytes = reader.GetFieldValue<byte[]>(0);
+                if (!reader.Read() || reader.IsDBNull(0) ||
+                    !SafePicture.TryRead(reader.GetValue(0), out var pictureData, out var mimeType))
+                    return NotFound("Kein gültiges Bild vorhanden.");
 
-                        // Prüfen, ob das eigentlich Text (Base64) ist
-                        // Heuristik: enthält nur Base64-Zeichen?
-                        var looksLikeText = bytes.Length > 0 && bytes.Take(Math.Min(bytes.Length, 64)).All(b =>
-                            (b >= 0x20 && b <= 0x7E) || b == (byte)'\r' || b == (byte)'\n' || b == (byte)'\t');
-
-                        if (looksLikeText)
-                        {
-                            var asString = Encoding.UTF8.GetString(bytes);
-
-                            if (asString.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-                            {
-                                int comma = asString.IndexOf(',');
-                                int semi = asString.IndexOf(';');
-                                if (comma > 0 && semi > 5)
-                                {
-                                    mimeType = asString.Substring(5, semi - 5); // z.B. image/jpeg
-                                    var base64 = asString.Substring(comma + 1);
-                                    pictureData = Convert.FromBase64String(base64);
-                                }
-                            }
-                            else
-                            {
-                                // Reine Base64-Kodierung ohne Prefix
-                                pictureData = Convert.FromBase64String(asString);
-                            }
-                        }
-                        else
-                        {
-                            // Echte Rohbytes
-                            pictureData = bytes;
-                        }
-                    }
-                    else
-                    {
-                        // Variante B: Spalte ist TEXT/VARCHAR
-                        var asString = reader.GetString(0);
-                        if (asString.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-                        {
-                            int comma = asString.IndexOf(',');
-                            int semi = asString.IndexOf(';');
-                            if (comma > 0 && semi > 5)
-                            {
-                                mimeType = asString.Substring(5, semi - 5);
-                                var base64 = asString.Substring(comma + 1);
-                                pictureData = Convert.FromBase64String(base64);
-                            }
-                        }
-                        else
-                        {
-                            pictureData = Convert.FromBase64String(asString);
-                        }
-                    }
-                }
-
-                if (pictureData == null || pictureData.Length == 0)
-                {
-                    return NotFound("Kein Bild vorhanden.");
-                }
-
-                // MIME-Typ notfalls aus Bytes erkennen
-                    mimeType ??= DetectMimeFromHeader(pictureData) ?? "application/octet-stream";
-
+                SafePicture.SetResponseHeaders(Response, privatePicture: false);
                 return File(pictureData, mimeType);
-            }
-            catch (FormatException ex)
-            {
-                return BadRequest($"Fehler beim Dekodieren des Bildes: {ex.Message}");
             }
             catch (Exception ex)
             {
-                return StatusCode(500, $"Fehler beim Laden des Bildes: {ex.Message}");
+                _logger.LogError(ex, "Could not load playdevice picture.");
+                return StatusCode(500, "Fehler beim Laden des Bildes.");
             }
         }
-
-        // Einfache Signaturerkennung (PNG, JPEG, GIF, WebP)
-        private static string? DetectMimeFromHeader(byte[] bytes)
-        {
-            if (bytes.Length >= 8 &&
-                bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
-                bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A)
-                return "image/png";
-
-            if (bytes.Length >= 3 &&
-                bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
-                return "image/jpeg";
-
-            if (bytes.Length >= 6 &&
-                bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38 &&
-                (bytes[4] == 0x39 || bytes[4] == 0x37) && bytes[5] == 0x61)
-                return "image/gif";
-
-            if (bytes.Length >= 12 &&
-                Encoding.ASCII.GetString(bytes, 0, 4) == "RIFF" &&
-                Encoding.ASCII.GetString(bytes, 8, 4) == "WEBP")
-                return "image/webp";
-
-            return null;
-        }
-
 
         // PUT Playdevice/3736373/Picture
         [Route("/Playdevice/{playdevicefid}/Picture")]
@@ -158,6 +67,14 @@ namespace playground_check_service.Controllers
         public IActionResult PutPicture(int playdeviceFid, [FromBody] Image pictureBase64, bool dryRun = false)
         {
             if (dryRun) return Ok();
+
+            User userFromDb = LoginController.getAuthorizedUser(this.User, false);
+            if (userFromDb == null || userFromDb.fid <= 0 || !userFromDb.active)
+                return Forbid();
+
+            if (playdeviceFid <= 0 || pictureBase64 == null ||
+                !SafePicture.IsValidUpload(pictureBase64.Data))
+                return BadRequest("Ungültiges Bild oder Bildformat.");
 
             using (NpgsqlConnection pgConn = new NpgsqlConnection(AppConfig.connectionString))
             {
